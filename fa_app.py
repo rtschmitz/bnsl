@@ -3977,6 +3977,14 @@ INDEX_HTML = f"""
   </div>
 
   <hr class="sep" />
+  <div class="topbar" aria-label="Free-agent pagination">
+    <label class="pill">Players per page:
+      <select id="page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option><option value="250">250</option></select>
+    </label>
+    <span id="page-summary" class="pill">Loading players…</span>
+    <button id="prev-page" class="btn" type="button">← Previous</button>
+    <button id="next-page" class="btn" type="button">Next →</button>
+  </div>
   <div class="table-wrap">
     <table data-sortable="true">
     <thead>
@@ -3995,6 +4003,11 @@ INDEX_HTML = f"""
     </thead>
     <tbody id="fa-body"></tbody>
   </table>
+  </div>
+  <div class="topbar" aria-label="Free-agent pagination" style="margin-top:10px;">
+    <span id="page-summary-bottom" class="pill">Loading players…</span>
+    <button id="prev-page-bottom" class="btn" type="button">← Previous</button>
+    <button id="next-page-bottom" class="btn" type="button">Next →</button>
   </div>
   
   <dialog id="bid-modal">
@@ -4052,6 +4065,10 @@ const positionFilter = document.getElementById('position-filter');
 const faLockPill = document.getElementById('fa-lock-pill');
 const capSpacePill = document.getElementById('cap-space-pill');
 const capSpaceStatus = document.getElementById('cap-space-status');
+const pageSizeSelect = document.getElementById('page-size');
+const pageSummaries = [document.getElementById('page-summary'), document.getElementById('page-summary-bottom')];
+const prevPageButtons = [document.getElementById('prev-page'), document.getElementById('prev-page-bottom')];
+const nextPageButtons = [document.getElementById('next-page'), document.getElementById('next-page-bottom')];
 
 const modal = document.getElementById('bid-modal');
 const modalClose = document.getElementById('modal-close');
@@ -4082,6 +4099,10 @@ let state = {{
   showUnrated: false,
   position: "",
   players: [],
+  page: 1,
+  pageSize: 50,
+  totalPlayers: 0,
+  totalPages: 1,
   modalPlayer: null
 }};
 
@@ -4176,6 +4197,8 @@ async function fetchPlayers() {{
     hide_signed: state.hideSigned ? '1' : '0',
     show_unrated: state.showUnrated ? '1' : '0',
     position: state.position || '',
+    page: String(state.page),
+    page_size: String(state.pageSize),
   }});
   const res = await fetch('/fa/api/free_agents?' + params.toString());
   const data = await res.json();
@@ -4184,6 +4207,15 @@ async function fetchPlayers() {{
   if (requestSeq !== playersRequestSeq) return;
 
   state.players = data.players || [];
+  state.page = Number(data.page || 1);
+  state.totalPlayers = Number(data.total_players || 0);
+  state.totalPages = Number(data.total_pages || 1);
+  const firstPlayer = state.totalPlayers ? ((state.page - 1) * state.pageSize + 1) : 0;
+  const lastPlayer = Math.min(state.page * state.pageSize, state.totalPlayers);
+  const pageSummary = firstPlayer + "–" + lastPlayer + " of " + state.totalPlayers + " players • Page " + state.page + " of " + state.totalPages;
+  pageSummaries.forEach(el => {{ el.textContent = pageSummary; }});
+  prevPageButtons.forEach(btn => {{ btn.disabled = state.page <= 1; }});
+  nextPageButtons.forEach(btn => {{ btn.disabled = state.page >= state.totalPages; }});
   renderPlayers();
 }}
 
@@ -4404,23 +4436,39 @@ function debounce(fn, ms) {{
 
 searchInput.addEventListener('input', debounce(() => {{
   state.search = searchInput.value;
+  state.page = 1;
   fetchPlayers();
 }}, 120));
 
 hideSigned.addEventListener('change', () => {{
   state.hideSigned = hideSigned.checked;
+  state.page = 1;
   fetchPlayers();
 }});
 
 showUnrated.addEventListener('change', () => {{
   state.showUnrated = showUnrated.checked;
+  state.page = 1;
   fetchPlayers();
 }});
 
 positionFilter.addEventListener('change', () => {{
   state.position = positionFilter.value || '';
+  state.page = 1;
   fetchPlayers();
 }});
+
+pageSizeSelect.addEventListener('change', () => {{
+  state.pageSize = Number(pageSizeSelect.value) || 50;
+  state.page = 1;
+  fetchPlayers();
+}});
+prevPageButtons.forEach(btn => btn.addEventListener('click', () => {{
+  if (state.page > 1) {{ state.page -= 1; fetchPlayers(); }}
+}}));
+nextPageButtons.forEach(btn => btn.addEventListener('click', () => {{
+  if (state.page < state.totalPages) {{ state.page += 1; fetchPlayers(); }}
+}}));
 
 teamSelect.addEventListener('change', async () => {{
   const t = teamSelect.value || '';
@@ -5169,11 +5217,26 @@ def api_login_team():
 @fa_bp.get("/api/free_agents")
 def api_free_agents():
     init_db()
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(request.args.get("page_size", "50"))
+    except (TypeError, ValueError):
+        page_size = 50
+    if page_size not in (25, 50, 100, 250):
+        page_size = 50
     search = (request.args.get("search") or "").strip()
     hide_signed = (request.args.get("hide_signed") == "1")
     show_unrated = (request.args.get("show_unrated") == "1")
     position = (request.args.get("position") or "").strip()
     players = fetch_free_agents(search=search, hide_signed=hide_signed, show_unrated=show_unrated, position=position)
+    total_players = len(players)
+    total_pages = max(1, (total_players + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    start = (page - 1) * page_size
+    players = players[start:start + page_size]
 
     # Mark whether each player is in the current user's watchlist (if logged in)
     authed_team = session.get("authed_team", "") or ""
@@ -5188,7 +5251,13 @@ def api_free_agents():
     for p in players:
         p["in_watchlist"] = (p["id"] in in_watch)
 
-    return jsonify({"players": players})
+    return jsonify({
+        "players": players,
+        "page": page,
+        "page_size": page_size,
+        "total_players": total_players,
+        "total_pages": total_pages,
+    })
 
 @fa_bp.get("/player_image/<int:mlbam_id>.png")
 def player_image(mlbam_id: int):

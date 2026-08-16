@@ -1337,6 +1337,16 @@ def api_players():
     rulev_only = (request.args.get("rulev_only") == "1")
     contract_decisions_only = (request.args.get("contract_decisions_only") == "1")
     roster_locked = is_roster_locked()
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(request.args.get("page_size", "50"))
+    except (TypeError, ValueError):
+        page_size = 50
+    if page_size not in (25, 50, 100, 250):
+        page_size = 50
     forty_man_count = None
     active_count = None
     
@@ -1455,8 +1465,18 @@ def api_players():
             "can_decline_arbitration": can_edit and not roster_locked and pending_arb,
         })
 
+    total_players = len(out)
+    total_pages = max(1, (total_players + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    start = (page - 1) * page_size
+    out = out[start:start + page_size]
+
     return jsonify({
         "players": out,
+        "page": page,
+        "page_size": page_size,
+        "total_players": total_players,
+        "total_pages": total_pages,
         "teams": TEAM_ABBRS,
         "contract_types": CONTRACT_TYPES,
         "positions": POSITIONS,
@@ -1787,6 +1807,8 @@ ROSTER_HTML = """
     .danger { border-color: rgba(255,77,109,.45); }
     .decision { color: var(--gold); font-weight: 700; }
     .muted { opacity:.72; }
+    .pagination-bar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:12px 0; }
+    .pagination-bar .page-summary { min-width:230px; text-align:center; }
   </style>
 </head>
 <body>
@@ -1809,7 +1831,16 @@ ROSTER_HTML = """
       <span id="forty-man-count" style="display:none;"></span>
     </div>
 
-    <table data-sortable="true">
+    <div class="pagination-bar" aria-label="Roster pagination">
+      <label class="pill">Players per page:
+        <select id="page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option><option value="250">250</option></select>
+      </label>
+      <span id="page-summary" class="pill page-summary">Loading players…</span>
+      <button id="prev-page" class="btn" type="button">← Previous</button>
+      <button id="next-page" class="btn" type="button">Next →</button>
+    </div>
+
+    <table id="roster-table" data-sortable="true">
       <thead>
         <tr>
           <th>Pos</th>
@@ -1833,6 +1864,11 @@ ROSTER_HTML = """
       </thead>
       <tbody id="roster-body"></tbody>
     </table>
+    <div class="pagination-bar" aria-label="Roster pagination">
+      <span id="page-summary-bottom" class="pill page-summary">Loading players…</span>
+      <button id="prev-page-bottom" class="btn" type="button">← Previous</button>
+      <button id="next-page-bottom" class="btn" type="button">Next →</button>
+    </div>
   </div>
 
 <script>
@@ -1849,6 +1885,10 @@ const loginBtn = document.getElementById("login-btn");
 const loginStatus = document.getElementById("login-status");
 const rosterLockStatus = document.getElementById("roster-lock-status");
 const fortyManCount = document.getElementById("forty-man-count");
+const pageSizeSelect = document.getElementById("page-size");
+const pageSummaries = [document.getElementById("page-summary"), document.getElementById("page-summary-bottom")];
+const prevPageButtons = [document.getElementById("prev-page"), document.getElementById("prev-page-bottom")];
+const nextPageButtons = [document.getElementById("next-page"), document.getElementById("next-page-bottom")];
 
 let state = {
   authedTeam: "",
@@ -1861,6 +1901,10 @@ let state = {
   rulevOnly: false,
   contractDecisionsOnly: false,
   rosterLocked: false,
+  page: 1,
+  pageSize: 50,
+  totalPlayers: 0,
+  totalPages: 1,
 };
 
 function esc(s) {
@@ -1930,6 +1974,8 @@ async function fetchPlayers() {
     fa_class: state.faClass,
     rulev_only: state.rulevOnly ? "1" : "0",
     contract_decisions_only: state.contractDecisionsOnly ? "1" : "0",
+    page: String(state.page),
+    page_size: String(state.pageSize),
   });
 
   const res = await fetch("api/players?" + params.toString());
@@ -1937,6 +1983,16 @@ async function fetchPlayers() {
 
   // Ignore stale responses from earlier searches/filters that finished late.
   if (requestSeq !== playersRequestSeq) return;
+
+  state.page = Number(data.page || 1);
+  state.totalPlayers = Number(data.total_players || 0);
+  state.totalPages = Number(data.total_pages || 1);
+  const firstPlayer = state.totalPlayers ? ((state.page - 1) * state.pageSize + 1) : 0;
+  const lastPlayer = Math.min(state.page * state.pageSize, state.totalPlayers);
+  const pageSummary = firstPlayer + "–" + lastPlayer + " of " + state.totalPlayers + " players • Page " + state.page + " of " + state.totalPages;
+  pageSummaries.forEach(el => { el.textContent = pageSummary; });
+  prevPageButtons.forEach(btn => { btn.disabled = state.page <= 1; });
+  nextPageButtons.forEach(btn => { btn.disabled = state.page >= state.totalPages; });
 
   state.rosterLocked = !!data.roster_locked;
   rosterLockStatus.textContent = state.rosterLocked ? "Roster locked" : "";
@@ -2090,16 +2146,21 @@ function debounce(fn, ms) {
 
 search.addEventListener("input", debounce(() => {
   state.search = search.value;
+  state.page = 1;
   fetchPlayers();
 }, 120));
 
-teamFilter.onchange = () => { state.team = teamFilter.value; fetchPlayers(); };
-contractFilter.onchange = () => { state.contractType = contractFilter.value; fetchPlayers(); };
-positionFilter.onchange = () => { state.position = positionFilter.value; fetchPlayers(); };
-statusFilter.onchange = () => { state.rosterStatus = statusFilter.value; fetchPlayers(); };
-faClassFilter.onchange = () => { state.faClass = faClassFilter.value; fetchPlayers(); };
-rulevOnly.onchange = () => { state.rulevOnly = rulevOnly.checked; fetchPlayers(); };
-contractDecisionsOnly.onchange = () => { state.contractDecisionsOnly = contractDecisionsOnly.checked; fetchPlayers(); };
+teamFilter.onchange = () => { state.team = teamFilter.value; state.page = 1; fetchPlayers(); };
+contractFilter.onchange = () => { state.contractType = contractFilter.value; state.page = 1; fetchPlayers(); };
+positionFilter.onchange = () => { state.position = positionFilter.value; state.page = 1; fetchPlayers(); };
+statusFilter.onchange = () => { state.rosterStatus = statusFilter.value; state.page = 1; fetchPlayers(); };
+faClassFilter.onchange = () => { state.faClass = faClassFilter.value; state.page = 1; fetchPlayers(); };
+rulevOnly.onchange = () => { state.rulevOnly = rulevOnly.checked; state.page = 1; fetchPlayers(); };
+contractDecisionsOnly.onchange = () => { state.contractDecisionsOnly = contractDecisionsOnly.checked; state.page = 1; fetchPlayers(); };
+
+pageSizeSelect.onchange = () => { state.pageSize = Number(pageSizeSelect.value) || 50; state.page = 1; fetchPlayers(); };
+prevPageButtons.forEach(btn => btn.onclick = () => { if (state.page > 1) { state.page -= 1; fetchPlayers(); } });
+nextPageButtons.forEach(btn => btn.onclick = () => { if (state.page < state.totalPages) { state.page += 1; fetchPlayers(); } });
 
 loginBtn.onclick = async () => {
   const team = prompt("Team abbreviation?");
